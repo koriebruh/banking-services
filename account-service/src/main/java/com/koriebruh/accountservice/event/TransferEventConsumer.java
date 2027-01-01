@@ -23,6 +23,7 @@ import reactor.core.publisher.Mono;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -77,7 +78,7 @@ public class TransferEventConsumer {
                 .as(transactionalOperator::transactional)
                 .block(SETTLE_TIMEOUT);
 
-        publishResult(outcome);
+        publishResult(event, outcome);
     }
 
     /**
@@ -196,16 +197,22 @@ public class TransferEventConsumer {
                 .referenceId(event.getReferenceId())
                 .status(failureReason == null ? TransferOutcome.COMPLETED : TransferOutcome.FAILED)
                 .failureReason(failureReason)
-                .createdAt(Instant.now())
+                // PostgreSQL keeps microseconds: a redelivery must publish the same value as the first time
+                .createdAt(Instant.now().truncatedTo(ChronoUnit.MICROS))
                 .build();
     }
 
-    private void publishResult(TransferOutcome outcome) throws Exception {
+    private void publishResult(TransferEvent event, TransferOutcome outcome) throws Exception {
         byte[] payload = MAPPER.writeValueAsBytes(new TransferResultEvent(
                 outcome.getReferenceId(),
                 outcome.getStatus(),
                 outcome.getFailureReason(),
-                outcome.getCreatedAt().toString()));
+                outcome.getCreatedAt().toString(),
+                event.getUserCode(),
+                event.getSourceAccountNumber(),
+                event.getTargetAccountNumber(),
+                event.getAmount().toPlainString(),
+                event.getCurrency()));
 
         bytesKafkaTemplate.send(resultTopic, outcome.getReferenceId(), payload)
                 .get(PUBLISH_TIMEOUT_SECONDS, TimeUnit.SECONDS);

@@ -150,6 +150,34 @@ class TransferEventKafkaTest extends BaseIntegrationTest {
         assertThat(balance(target)).isEqualByComparingTo("40");
     }
 
+    // notification-service has no database: every result must be usable alone, and a redelivery must not differ
+    @Test
+    void result_carriesTheTransferFields_andIsIdenticalOnRedelivery() throws Exception {
+        String source = account("100");
+        String target = account("0");
+        for (String[] expected : new String[][]{{"40.50", "COMPLETED", null}, {"500", "FAILED", "INSUFFICIENT_BALANCE"}}) {
+            String ref = UUID.randomUUID().toString();
+            String payload = event(ref, source, target, expected[0]);
+            send(source, payload);
+            send(source, payload);
+
+            List<String> results = read("transfer.results", ref, 2);
+            assertThat(results).hasSize(2);
+            assertThat(results.get(1)).isEqualTo(results.get(0));
+
+            JsonNode result = MAPPER.readTree(results.get(0));
+            JsonNode sent = MAPPER.readTree(payload);
+            for (String field : List.of("reference_id", "user_code", "source_account_number",
+                    "target_account_number", "amount", "currency")) {
+                assertThat(result.get(field)).as(field).isEqualTo(sent.get(field)); // amount stays a JSON string
+            }
+            assertThat(result.get("status").asText()).isEqualTo(expected[1]);
+            assertThat(result.get("failure_reason").textValue()).isEqualTo(expected[2]);
+            assertThat(result.get("occurred_at").isTextual()).isTrue();
+            assertThat(result.size()).isEqualTo(9);
+        }
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private String event(String ref, String source, String target, String amount) throws Exception {

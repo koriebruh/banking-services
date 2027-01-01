@@ -84,11 +84,12 @@ func TestTransferResults(t *testing.T) {
 	newTransfer := func(s entity.TransferStatus) string {
 		return saveTransfer(t, user, number(), number(), s).ReferenceID
 	}
+	// The fields after occurred_at are for other consumers and must be ignored here
 	completed := func(ref string) string {
-		return fmt.Sprintf(`{"reference_id":%q,"status":"COMPLETED","failure_reason":null,"occurred_at":"2026-05-01T10:00:00.123456Z"}`, ref)
+		return fmt.Sprintf(`{"reference_id":%q,"status":"COMPLETED","failure_reason":null,"occurred_at":"2026-05-01T10:00:00.123456Z","user_code":"USR-A","source_account_number":"1","target_account_number":"2","amount":"40.50","currency":"IDR"}`, ref)
 	}
 	failed := func(ref string) string {
-		return fmt.Sprintf(`{"reference_id":%q,"status":"FAILED","failure_reason":"INSUFFICIENT_BALANCE","occurred_at":"2026-05-01T10:00:00Z"}`, ref)
+		return fmt.Sprintf(`{"reference_id":%q,"status":"FAILED","failure_reason":"INSUFFICIENT_BALANCE","occurred_at":"2026-05-01T10:00:00Z","user_code":"USR-A","source_account_number":"1","target_account_number":"2","amount":"40.50","currency":"IDR"}`, ref)
 	}
 
 	t.Run("completed, delivered twice", func(t *testing.T) {
