@@ -347,6 +347,10 @@ func (uc *TransferUseCase) GetMyTransfers(ctx context.Context, userID uuid.UUID,
 // GetAccountHistory returns paginated mutation history for an account number.
 // Direction is derived: source = DEBIT, target = CREDIT.
 func (uc *TransferUseCase) GetAccountHistory(ctx context.Context, userID uuid.UUID, accountNumber string, params *model.TransferQueryParams) (*model.TransferHistoryResponse, error) {
+	if err := uc.requireOwner(ctx, accountNumber, userID); err != nil {
+		return nil, err
+	}
+
 	from, to := parseDateRange(params.From, params.To)
 	offset := params.Page * params.Size
 

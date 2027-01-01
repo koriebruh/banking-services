@@ -90,7 +90,35 @@ func TestConfirm_RefusesPendingTransferFromSomeoneElsesAccount(t *testing.T) {
 	}
 }
 
-// #4: over HTTP the two cases must be indistinguishable, or account numbers can be probed.
+// #5
+func TestAccountHistory_OnlyForOwner(t *testing.T) {
+	alice, bob := uuid.New(), uuid.New()
+	alices, bobs, unknownOwner := number(), number(), number()
+	uc := newUseCase(t, map[string]account{
+		alices:       {alice.String(), "CLOSED"}, // the owner keeps access to the history of a closed account
+		bobs:         {bob.String(), "ACTIVE"},
+		unknownOwner: {"", "ACTIVE"},
+	})
+	done := saveTransfer(t, alice, alices, bobs, entity.TransferStatusCompleted)
+	saveTransfer(t, alice, alices, bobs, entity.TransferStatusProcessing) // not booked, not history
+	saveTransfer(t, alice, unknownOwner, bobs, entity.TransferStatusCompleted)
+
+	resp, err := uc.GetAccountHistory(context.Background(), alice, alices, &model.TransferQueryParams{Size: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Data) != 1 || resp.Data[0].ReferenceID != done.ReferenceID || resp.Data[0].Direction != "DEBIT" {
+		t.Errorf("own history = %+v, want only %s", resp.Data, done.ReferenceID)
+	}
+
+	for name, acc := range map[string]string{"someone else's": bobs, "without owner": unknownOwner, "missing": number()} {
+		if resp, err := uc.GetAccountHistory(context.Background(), alice, acc, &model.TransferQueryParams{Size: 20}); !errors.Is(err, exception.ErrAccountNotFound) {
+			t.Errorf("%s account: resp = %+v, error = %v, want %v", name, resp, err, exception.ErrAccountNotFound)
+		}
+	}
+}
+
+// #4, #5: over HTTP the two cases must be indistinguishable, or account numbers can be probed.
 func TestForeignAndMissingAccountAnswerTheSame(t *testing.T) {
 	alice := uuid.New()
 	alices, bobs, missing := number(), number(), number()
@@ -102,6 +130,7 @@ func TestForeignAndMissingAccountAnswerTheSame(t *testing.T) {
 			return call(t, app, "POST", "/transfers",
 				`{"source_account_number":"`+acc+`","target_account_number":"`+alices+`","amount":"1","source_currency":"IDR","target_currency":"IDR"}`)
 		},
+		"history": func(acc string) (int, string) { return call(t, app, "GET", "/history/"+acc, "") },
 	} {
 		foreignCode, foreignMsg := request(bobs)
 		missingCode, missingMsg := request(missing)
@@ -119,6 +148,7 @@ func newApp(uc *usecase.TransferUseCase, user uuid.UUID) *fiber.App {
 		return ctx.Next()
 	})
 	app.Post("/transfers", c.Initiate)
+	app.Get("/history/:accountNumber", c.GetAccountHistory)
 	return app
 }
 
