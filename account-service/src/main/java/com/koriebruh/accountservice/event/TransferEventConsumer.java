@@ -1,37 +1,57 @@
 package com.koriebruh.accountservice.event;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.koriebruh.accountservice.entity.Account;
 import com.koriebruh.accountservice.entity.BalanceLedger;
+import com.koriebruh.accountservice.entity.TransferOutcome;
 import com.koriebruh.accountservice.repository.AccountRepository;
 import com.koriebruh.accountservice.repository.BalanceLedgerRepository;
+import com.koriebruh.accountservice.repository.TransferOutcomeRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.kafka.annotation.KafkaListener;
-import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 
 /**
- * Consumes transfer.event from transaction-service.
+ * Consumes transfer.events from transfer-service. This is where a transfer is decided.
  *
- * Flow per event:
- *   1. Check balance_ledger for reference_id (idempotency guard)
- *   2. Debit source account + insert ledger entry (negative amount)
- *   3. Credit target account + insert ledger entry (positive amount)
- *   4. Acknowledge Kafka offset only after both writes succeed
+ * Flow per event, steps 1-4 in one database transaction:
+ *   1. Lock every account involved, always in account_number order
+ *   2. Outcome already stored for this reference_id? Keep it, move nothing
+ *   3. Check both accounts; if one check fails nothing moves and the outcome is FAILED
+ *   4. Debit + credit + ledger entries + outcome
+ *
+ * The method blocks until all of this is done. Any exception reaches the container's error
+ * handler (see KafkaConfig), which retries and finally moves the record to the dead letter topic.
+ * A redelivery finds the stored outcome and changes nothing.
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class TransferEventConsumer {
 
+    private static final String EXTERNAL = "EXTERNAL"; // source of a TOP_UP, not an account of this bank
+    private static final Duration SETTLE_TIMEOUT = Duration.ofSeconds(30);
+
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+
     private final AccountRepository accountRepository;
     private final BalanceLedgerRepository balanceLedgerRepository;
+    private final TransferOutcomeRepository transferOutcomeRepository;
     private final TransactionalOperator transactionalOperator;
 
     @KafkaListener(
@@ -39,75 +59,112 @@ public class TransferEventConsumer {
             groupId = "account-service",
             containerFactory = "transferEventListenerFactory"
     )
-    public void consume(ConsumerRecord<String, TransferEvent> record, Acknowledgment ack) {
-        TransferEvent event = record.value();
+    public void consume(ConsumerRecord<String, byte[]> record) throws Exception {
+        TransferEvent event = parse(record.value());
         log.info("Received transfer.event referenceId={}", event.getReferenceId());
 
-        balanceLedgerRepository.existsByReferenceId(event.getReferenceId() + ":credit")
-                .flatMap(exists -> {
-                    if (exists) {
-                        log.warn("Duplicate transfer.event skipped referenceId={}", event.getReferenceId());
-                        return Mono.empty();
-                    }
-
-                    // TOP_UP — source EXTERNAL, skip debit
-                    if ("EXTERNAL".equals(event.getSourceAccountNumber())) {
-                        log.info("TOP_UP detected referenceId={}, skipping debit", event.getReferenceId());
-                        return processCredit(event);
-                    }
-
-                    return processDebit(event).then(processCredit(event));
-                })
+        settle(event)
                 .as(transactionalOperator::transactional)
-                .subscribeOn(Schedulers.boundedElastic())
-                .subscribe(
-                        unused -> {},
-                        error -> log.error("Failed to process transfer.event referenceId={}, reason={}",
-                                event.getReferenceId(), error.getMessage()),
-                        () -> ack.acknowledge()
-                );
+                .block(SETTLE_TIMEOUT);
     }
 
-    private Mono<Void> processDebit(TransferEvent event) {
-        return accountRepository.findByAccountNumberForUpdate(event.getSourceAccountNumber())
-                .flatMap(account -> {
-                    BigDecimal newBalance = account.getBalance().subtract(event.getAmount());
-                    BigDecimal debitAmount = event.getAmount().negate(); // negative = DEBIT
+    /**
+     * Anything rejected here can never succeed: it goes to the dead letter topic without retries.
+     */
+    private TransferEvent parse(byte[] value) throws Exception {
+        if (value == null) {
+            throw new IllegalArgumentException("transfer.event without a value");
+        }
+        TransferEvent event = MAPPER.readValue(value, TransferEvent.class);
+        if (event == null
+                || event.getReferenceId() == null || event.getReferenceId().isBlank()
+                || event.getSourceAccountNumber() == null
+                || event.getTargetAccountNumber() == null
+                || event.getSourceAccountNumber().equals(event.getTargetAccountNumber())
+                || event.getAmount() == null || event.getAmount().signum() <= 0) {
+            throw new IllegalArgumentException("transfer.event is incomplete or invalid");
+        }
+        return event;
+    }
 
-                    BalanceLedger ledger = BalanceLedger.builder()
-                            .accountId(account.getId())
-                            .amount(debitAmount)
-                            .balanceBefore(account.getBalance())
-                            .balanceAfter(newBalance)
-                            .referenceId(event.getReferenceId() + ":debit")
-                            .createdAt(Instant.now())
-                            .build();
+    private Mono<TransferOutcome> settle(TransferEvent event) {
+        boolean topUp = EXTERNAL.equals(event.getSourceAccountNumber());
+        List<String> numbers = topUp
+                ? List.of(event.getTargetAccountNumber())
+                : List.of(event.getSourceAccountNumber(), event.getTargetAccountNumber());
 
-                    return accountRepository.updateBalanceWithOptimisticLock(
-                                    account.getId(), newBalance, account.getBalance())
-                            .then(balanceLedgerRepository.save(ledger));
-                })
+        return accountRepository.findAllByAccountNumberInForUpdate(numbers)
+                .collectMap(Account::getAccountNumber)
+                .flatMap(accounts -> transferOutcomeRepository.findByReferenceId(event.getReferenceId())
+                        .doOnNext(o -> log.warn("Duplicate transfer.event skipped referenceId={}", o.getReferenceId()))
+                        .switchIfEmpty(Mono.defer(() -> decide(event, topUp, accounts)
+                                .flatMap(transferOutcomeRepository::save))));
+    }
+
+    private Mono<TransferOutcome> decide(TransferEvent event, boolean topUp, Map<String, Account> accounts) {
+        // Booked before transfer_outcome existed
+        return balanceLedgerRepository.existsByReferenceId(event.getReferenceId() + ":credit")
+                .flatMap(booked -> {
+                    if (booked) {
+                        return Mono.just(outcome(event, null));
+                    }
+
+                    Account source = accounts.get(event.getSourceAccountNumber());
+                    Account target = accounts.get(event.getTargetAccountNumber());
+                    String refusal = topUp ? null : refuseDebit(source);
+                    if (refusal == null && (target == null || !target.isOperational())) {
+                        refusal = "TARGET_ACCOUNT_NOT_ACTIVE";
+                    }
+                    if (refusal != null) {
+                        log.warn("Transfer refused referenceId={}, reason={}", event.getReferenceId(), refusal);
+                        return Mono.just(outcome(event, refusal));
+                    }
+
+                    Mono<Void> debit = topUp
+                            ? Mono.empty()
+                            : post(source, event.getAmount().negate(), event.getReferenceId() + ":debit");
+                    return debit
+                            .then(post(target, event.getAmount(), event.getReferenceId() + ":credit"))
+                            .thenReturn(outcome(event, null));
+                });
+    }
+
+    private String refuseDebit(Account source) {
+        if (source == null || !source.isOperational()) {
+            return "SOURCE_ACCOUNT_NOT_ACTIVE";
+        }
+        return null;
+    }
+
+    /**
+     * Changes the balance and writes the matching ledger entry. Positive = CREDIT, negative = DEBIT.
+     */
+    private Mono<Void> post(Account account, BigDecimal amount, String ledgerReference) {
+        BigDecimal newBalance = account.getBalance().add(amount);
+
+        BalanceLedger ledger = BalanceLedger.builder()
+                .accountId(account.getId())
+                .amount(amount)
+                .balanceBefore(account.getBalance())
+                .balanceAfter(newBalance)
+                .referenceId(ledgerReference)
+                .createdAt(Instant.now())
+                .build();
+
+        return accountRepository.updateBalanceWithOptimisticLock(account.getId(), newBalance, account.getBalance())
+                .filter(updatedRows -> updatedRows == 1)
+                .switchIfEmpty(Mono.error(() -> new OptimisticLockingFailureException(
+                        "Balance changed by someone else, ledgerReference=" + ledgerReference)))
+                .then(Mono.defer(() -> balanceLedgerRepository.save(ledger)))
                 .then();
     }
 
-    private Mono<Void> processCredit(TransferEvent event) {
-        return accountRepository.findByAccountNumber(event.getTargetAccountNumber())
-                .flatMap(account -> {
-                    BigDecimal newBalance = account.getBalance().add(event.getAmount());
-
-                    BalanceLedger ledger = BalanceLedger.builder()
-                            .accountId(account.getId())
-                            .amount(event.getAmount()) // positive = CREDIT
-                            .balanceBefore(account.getBalance())
-                            .balanceAfter(newBalance)
-                            .referenceId(event.getReferenceId() + ":credit")
-                            .createdAt(Instant.now())
-                            .build();
-
-                    return accountRepository.updateBalanceWithOptimisticLock(
-                                    account.getId(), newBalance, account.getBalance())
-                            .then(balanceLedgerRepository.save(ledger));
-                })
-                .then();
+    private TransferOutcome outcome(TransferEvent event, String failureReason) {
+        return TransferOutcome.builder()
+                .referenceId(event.getReferenceId())
+                .status(failureReason == null ? TransferOutcome.COMPLETED : TransferOutcome.FAILED)
+                .failureReason(failureReason)
+                .createdAt(Instant.now())
+                .build();
     }
 }

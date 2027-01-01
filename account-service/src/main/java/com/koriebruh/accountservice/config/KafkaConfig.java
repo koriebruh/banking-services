@@ -1,10 +1,11 @@
 package com.koriebruh.accountservice.config;
 
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.koriebruh.accountservice.event.AccountEvent;
-import com.koriebruh.accountservice.event.TransferEvent;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -15,17 +16,19 @@ import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.transaction.ReactiveTransactionManager;
 import org.springframework.transaction.reactive.TransactionalOperator;
+import org.springframework.util.backoff.ExponentialBackOff;
 
 import java.util.HashMap;
 import java.util.Map;
 
+@Slf4j
 @Configuration
 public class KafkaConfig {
 
@@ -80,12 +83,20 @@ public class KafkaConfig {
         return new KafkaTemplate<>(producerFactory());
     }
 
+    /**
+     * For payloads that are already serialized: dead letters.
+     */
     @Bean
-    public ConsumerFactory<String, TransferEvent> transferEventConsumerFactory() {
-        ObjectMapper mapper = new ObjectMapper()
-                .registerModule(new JavaTimeModule())
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+    public KafkaTemplate<String, byte[]> bytesKafkaTemplate() {
+        return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(producerFactory().getConfigurationProperties()));
+    }
 
+    /**
+     * Values stay raw bytes: the listener parses them, so a record that cannot be parsed
+     * reaches the error handler and the dead letter topic unchanged.
+     */
+    @Bean
+    public ConsumerFactory<String, byte[]> transferEventConsumerFactory() {
         Map<String, Object> config = new HashMap<>();
         config.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         config.put(ConsumerConfig.GROUP_ID_CONFIG, "account-service");
@@ -94,26 +105,43 @@ public class KafkaConfig {
         config.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
         config.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
 
-        return new DefaultKafkaConsumerFactory<>(
-                config,
-                new StringDeserializer(),
-                (topic, data) -> {
-                    try {
-                        return mapper.readValue(data, TransferEvent.class);
-                    } catch (Exception e) {
-                        throw new RuntimeException("Failed to deserialize TransferEvent", e);
-                    }
-                }
-        );
+        return new DefaultKafkaConsumerFactory<>(config);
     }
 
     @Bean
-    public ConcurrentKafkaListenerContainerFactory<String, TransferEvent> transferEventListenerFactory() {
-        ConcurrentKafkaListenerContainerFactory<String, TransferEvent> factory =
+    public ConcurrentKafkaListenerContainerFactory<String, byte[]> transferEventListenerFactory(
+            DefaultErrorHandler transferEventErrorHandler) {
+        ConcurrentKafkaListenerContainerFactory<String, byte[]> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(transferEventConsumerFactory());
-        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
+        // The offset is committed after the listener returned, or after the record reached the dead letter topic
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
+        factory.setCommonErrorHandler(transferEventErrorHandler);
         return factory;
+    }
+
+    /**
+     * Retries 8 times over about two minutes (1s, 2s, 4s ... at most 30s apart), then moves the
+     * record to {@code <topic>.DLT}. If that publish fails too, the record is not skipped but retried.
+     * Dead letters can be copied back to the topic at any time, the consumer is idempotent.
+     */
+    @Bean
+    public DefaultErrorHandler transferEventErrorHandler(
+            @Value("${app.kafka.transfer-retry-interval-ms:1000}") long retryIntervalMs) {
+        ExponentialBackOff backOff = new ExponentialBackOff(retryIntervalMs, 2.0);
+        backOff.setMaxInterval(30_000);
+        backOff.setMaxAttempts(8);
+
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(bytesKafkaTemplate(),
+                (record, ex) -> {
+                    log.error("Giving up on record topic={}, partition={}, offset={}: moving it to the dead letter topic",
+                            record.topic(), record.partition(), record.offset(), ex);
+                    return new TopicPartition(record.topic() + ".DLT", -1); // -1: partition chosen by key
+                });
+
+        DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, backOff);
+        errorHandler.addNotRetryableExceptions(JsonProcessingException.class, IllegalArgumentException.class);
+        return errorHandler;
     }
 
 }
