@@ -121,12 +121,14 @@ Transfers progress through a strict state machine:
 | `PENDING` | `InitiateTransfer` | Transfer drafted. Accounts validated but balances are not affected yet. Awaiting user confirmation. |
 | `PROCESSING` | `ConfirmTransfer` / `TopUp` | Handed to `account-service` through the outbox. The money has not moved yet. |
 | `COMPLETED` | Result from `account-service` | Debit and credit are booked. `settled_at` is the time that happened. |
-| `FAILED` | `CancelTransfer` / Result from `account-service` | User cancelled the pending transfer, or the transfer was refused and no money moved. `failure_reason` is `INSUFFICIENT_BALANCE`, `SOURCE_ACCOUNT_NOT_ACTIVE`, `TARGET_ACCOUNT_NOT_ACTIVE` or `CANCELLED_BY_USER`. |
+| `FAILED` | `CancelTransfer` / Result from `account-service` | User cancelled the pending transfer, or the transfer was refused and no money moved. `failure_reason` is `INSUFFICIENT_BALANCE`, `SOURCE_ACCOUNT_NOT_ACTIVE`, `TARGET_ACCOUNT_NOT_ACTIVE`, `TARGET_BALANCE_OUT_OF_RANGE` or `CANCELLED_BY_USER`. |
 | `REVERSED` | Future use | A completed transfer is reversed manually due to dispute or fraud. |
 
 A client that needs the final result polls `GET /transfers/:referenceId` after the confirm.
 
 If `account-service` cannot process an event after about two minutes of retries, it moves the event to `transfer.events.DLT` and the transfer stays `PROCESSING`, because nobody knows the outcome yet. Fix the cause and copy the record back to `transfer.events`: a reference that was already decided is never booked twice.
+
+**Upgrading from a version without `transfer.results`:** stop every old `account-service` instance, start the new ones, then update `transfer-service`. An old `account-service` moves the money but reports no result, so the transfer would stay `PROCESSING`. Before the upgrade, look for overdrawn accounts (`SELECT account_number, balance FROM account WHERE balance < 0`): until they are corrected, the database also rejects freezing or closing them.
 
 The topics `transfer.results` and `transfer.events.DLT` must exist if the broker does not create topics automatically.
 

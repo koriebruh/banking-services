@@ -12,7 +12,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 @SpringBootTest(properties = {
         "eureka.client.enabled=false",
         "spring.grpc.server.port=0",
-        "app.kafka.transfer-retry-interval-ms=50"
+        "app.kafka.transfer-retry-interval-ms=5"
 })
 public abstract class BaseIntegrationTest {
 

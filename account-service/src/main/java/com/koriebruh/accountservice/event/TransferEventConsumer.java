@@ -47,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 public class TransferEventConsumer {
 
     private static final String EXTERNAL = "EXTERNAL"; // source of a TOP_UP, not an account of this bank
+    private static final BigDecimal MAX_BALANCE = new BigDecimal("999999999999999.9999"); // NUMERIC(19,4)
     private static final Duration SETTLE_TIMEOUT = Duration.ofSeconds(30);
     private static final long PUBLISH_TIMEOUT_SECONDS = 30;
 
@@ -113,11 +114,17 @@ public class TransferEventConsumer {
     }
 
     private Mono<TransferOutcome> decide(TransferEvent event, boolean topUp, Map<String, Account> accounts) {
-        // Booked before transfer_outcome existed
-        return balanceLedgerRepository.existsByReferenceId(event.getReferenceId() + ":credit")
+        // Ledger entries without an outcome were booked before transfer_outcome existed
+        return Mono.zip(
+                        balanceLedgerRepository.existsByReferenceId(event.getReferenceId() + ":credit"),
+                        balanceLedgerRepository.existsByReferenceId(event.getReferenceId() + ":debit"))
                 .flatMap(booked -> {
-                    if (booked) {
+                    if (booked.getT1()) {
                         return Mono.just(outcome(event, null));
+                    }
+                    if (booked.getT2()) {
+                        return Mono.error(new IllegalArgumentException(
+                                "Booked by an earlier version as debit without credit, referenceId=" + event.getReferenceId()));
                     }
 
                     Account source = accounts.get(event.getSourceAccountNumber());
@@ -125,6 +132,9 @@ public class TransferEventConsumer {
                     String refusal = topUp ? null : refuseDebit(source, event.getAmount());
                     if (refusal == null && (target == null || !target.isOperational())) {
                         refusal = "TARGET_ACCOUNT_NOT_ACTIVE";
+                    }
+                    if (refusal == null && !fits(target.getBalance().add(event.getAmount()))) {
+                        refusal = "TARGET_BALANCE_OUT_OF_RANGE";
                     }
                     if (refusal != null) {
                         log.warn("Transfer refused referenceId={}, reason={}", event.getReferenceId(), refusal);
@@ -148,6 +158,14 @@ public class TransferEventConsumer {
             return "INSUFFICIENT_BALANCE";
         }
         return null;
+    }
+
+    /**
+     * The database rejects anything else on every attempt: too large for the column, or still below zero
+     * because the account was overdrawn before V4.
+     */
+    private boolean fits(BigDecimal balance) {
+        return balance.signum() >= 0 && balance.compareTo(MAX_BALANCE) <= 0;
     }
 
     /**

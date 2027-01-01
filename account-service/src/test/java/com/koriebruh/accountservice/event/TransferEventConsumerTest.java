@@ -20,6 +20,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Calls the listener method directly, from many threads where needed, against a real PostgreSQL:
@@ -132,6 +133,52 @@ class TransferEventConsumerTest extends BaseIntegrationTest {
         assertThat(balance(target)).isEqualByComparingTo("10");
     }
 
+    // A balance the column or the CHECK cannot hold fails on every attempt: refuse it, do not retry it for minutes
+    @Test
+    void receiverBalanceWouldNotFit_isRefused() throws Exception {
+        String full = account("999999999999999.9999", "ACTIVE");
+        String ref = ref();
+        deliver(ref, "EXTERNAL", full, "1");
+        assertThat(outcome(ref)).isEqualTo("FAILED TARGET_BALANCE_OUT_OF_RANGE");
+        assertThat(balance(full)).isEqualByComparingTo("999999999999999.9999");
+    }
+
+    @Test
+    void receiverStillNegativeFromBeforeV4_isRefused_untilACreditCoversIt() throws Exception {
+        sql("ALTER TABLE account DROP CONSTRAINT chk_account_balance_not_negative");
+        String negative = account("-50", "ACTIVE");
+        sql("ALTER TABLE account ADD CONSTRAINT chk_account_balance_not_negative CHECK (balance >= 0) NOT VALID");
+
+        String tooSmall = ref();
+        deliver(tooSmall, "EXTERNAL", negative, "20");
+        assertThat(outcome(tooSmall)).isEqualTo("FAILED TARGET_BALANCE_OUT_OF_RANGE");
+        assertThat(balance(negative)).isEqualByComparingTo("-50");
+
+        deliver(ref(), "EXTERNAL", negative, "60");
+        assertThat(balance(negative)).isEqualByComparingTo("10");
+    }
+
+    // Booked by the previous version, which did not store an outcome
+    @Test
+    void eventBookedBeforeOutcomesExisted_isNotBookedAgain() throws Exception {
+        String source = account("100", "ACTIVE");
+        String target = account("0", "ACTIVE");
+
+        String booked = ref();
+        ledger(source, booked + ":debit", "-40");
+        ledger(target, booked + ":credit", "40");
+        deliver(booked, source, target, "40");
+        assertThat(outcome(booked)).isEqualTo("COMPLETED null");
+
+        // Debit without credit: the money did move, so this must not be reported as FAILED. A human decides.
+        String half = ref();
+        ledger(source, half + ":debit", "-40");
+        assertThatThrownBy(() -> deliver(half, source, "0000000000", "40")).hasMessageContaining("debit without credit");
+        assertThat(outcome(half)).isNull();
+        assertThat(balance(source)).isEqualByComparingTo("100");
+        assertThat(balance(target)).isEqualByComparingTo("0");
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private Void deliver(String ref, String source, String target, String amount) throws Exception {
@@ -148,6 +195,20 @@ class TransferEventConsumerTest extends BaseIntegrationTest {
                 f.get();
             }
         }
+    }
+
+    private void sql(String sql) {
+        db.sql(sql).then().block(Duration.ofSeconds(5));
+    }
+
+    private void ledger(String number, String reference, String amount) {
+        sql("INSERT INTO balance_ledger (account_id, amount, balance_before, balance_after, reference_id) "
+                + "SELECT id, " + amount + ", 0, 0, '" + reference + "' FROM account WHERE account_number = '" + number + "'");
+    }
+
+    private String outcome(String ref) {
+        return db.sql("SELECT status, failure_reason FROM transfer_outcome WHERE reference_id = :r").bind("r", ref)
+                .map(row -> row.get("status") + " " + row.get("failure_reason")).one().block(Duration.ofSeconds(5));
     }
 
     static String ref() {
