@@ -28,6 +28,7 @@ type BootstrapConfig struct {
 	Validate      *validator.Validate
 	Config        *viper.Viper
 	KafkaProducer sarama.SyncProducer
+	KafkaConsumer sarama.ConsumerGroup
 	Grpc          *grpc.AccountGrpcClient
 	Telemetry     *telemetry.Providers
 }
@@ -46,6 +47,12 @@ func Bootstrap(cfg *BootstrapConfig) {
 	outboxWorker.Start(context.Background())
 
 	transferRepository := repository.NewTransferRepository(cfg.Log)
+
+	// Start Worker Result
+	resultWorker := worker.NewTransferResultWorker(cfg.DB, cfg.Log, cfg.KafkaConsumer, transferRepository,
+		cfg.Config.GetString("kafka.consumer.topic"))
+	resultWorker.Start(context.Background())
+
 	transferUseCase := usecase.NewTransferUseCase(
 		cfg.DB,
 		cfg.Log,

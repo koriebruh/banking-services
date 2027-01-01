@@ -2,14 +2,17 @@ package grpc
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"golang-clean-architecture/internal/gateway/grpc/pb"
+	"golang-clean-architecture/internal/shared/exception"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // AccountGrpcClient function as a client to connect into Grpc server
@@ -51,7 +54,7 @@ func (c *AccountGrpcClient) ValidateAccount(ctx context.Context, accountNumber, 
 
 	if !resp.Valid {
 		c.log.Warnf("[gRPC] Account invalid accountNumber=%s reason=%s", accountNumber, resp.Reason)
-		return nil, fmt.Errorf(resp.Reason)
+		return nil, reasonToError(resp.Reason)
 	}
 
 	return resp, nil
@@ -65,10 +68,29 @@ func (c *AccountGrpcClient) GetAccountDetail(ctx context.Context, accountNumber 
 	resp, err := c.client.GetAccountDetail(ctx, &pb.GetAccountDetailRequest{
 		AccountNumber: accountNumber,
 	})
+	if status.Code(err) == codes.NotFound {
+		return nil, exception.ErrAccountNotFound
+	}
 	if err != nil {
 		c.log.Errorf("[gRPC] GetAccountDetail failed accountNumber=%s: %v", accountNumber, err)
 		return nil, err
 	}
 
 	return resp, nil
+}
+
+// reasonToError turns the reason of account-service into the error the controller knows how to answer.
+func reasonToError(reason string) error {
+	switch reason {
+	case "ACCOUNT_NOT_FOUND":
+		return exception.ErrAccountNotFound
+	case "INSUFFICIENT_BALANCE":
+		return exception.ErrInsufficientBalance
+	case "FROZEN":
+		return exception.ErrAccountFrozen
+	case "CLOSED":
+		return exception.ErrAccountClosed
+	default:
+		return errors.New(reason)
+	}
 }

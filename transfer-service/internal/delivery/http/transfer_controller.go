@@ -47,7 +47,7 @@ func (c *TransferController) TopUp(ctx *fiber.Ctx) error {
 	}
 
 	return ctx.Status(fiber.StatusCreated).JSON(
-		response.Success("Top up successful", resp, correlationID),
+		response.Success("Top up accepted", resp, correlationID),
 	)
 }
 
@@ -200,6 +200,7 @@ func (c *TransferController) handleError(ctx *fiber.Ctx, err error, correlationI
 			response.Error(err.Error(), correlationID),
 		)
 	case errors.Is(err, exception.ErrTargetAccountNotActive),
+		errors.Is(err, exception.ErrAccountNotActive),
 		errors.Is(err, exception.ErrInsufficientBalance),
 		errors.Is(err, exception.ErrAccountFrozen),
 		errors.Is(err, exception.ErrAccountClosed),

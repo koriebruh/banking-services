@@ -30,7 +30,7 @@ flowchart LR
 ```
 
 ### 2. Confirm Transfer Flow (Outbox Pattern)
-Executes the transfer via pessimistic locking and reliably updates account balances asynchronously through Kafka.
+Hands the transfer to `account-service`, which decides under its own row locks whether the money moves, and waits for the result.
 
 ```mermaid
 flowchart LR
@@ -40,16 +40,23 @@ flowchart LR
     DB[("PostgreSQL\n(transfer_db)")]
     OUTBOX["OutboxWorker\n(Background Poller)"]
     KAFKA["Kafka Topic\n(transfer.events)"]
+    ACCOUNT_SVC["account-service\n(debit + credit)"]
+    RESULTS["Kafka Topic\n(transfer.results)"]
+    RESULT["TransferResultWorker\n(Consumer Group)"]
 
     CLIENT -->|"1. POST /transfers/{id}/confirm"| API
     API -->|"2. Confirm Logic"| UC
-    UC -->|"3. Save Transfer (COMPLETED) & Outbox Event\n(Single DB Transaction & Pessimistic Lock)"| DB
+    UC -->|"3. Save Transfer (PROCESSING) & Outbox Event\n(Single DB Transaction & Pessimistic Lock)"| DB
     OUTBOX -->|"4. Poll PENDING events"| DB
     OUTBOX -->|"5. Publish Event"| KAFKA
+    KAFKA --> ACCOUNT_SVC
+    ACCOUNT_SVC -->|"6. Publish Outcome"| RESULTS
+    RESULTS --> RESULT
+    RESULT -->|"7. COMPLETED or FAILED"| DB
 ```
 
 ### 3. Top-Up Flow (External to Bank)
-Validates the target account and directly completes the transaction while utilizing the Outbox pattern.
+Validates the target account and credits it the same way as a confirmed transfer. The result arrives through steps 6 and 7 above.
 
 ```mermaid
 flowchart LR
@@ -66,7 +73,7 @@ flowchart LR
     API -->|"2. TopUp Logic"| UC
     UC -->|"3. Validate Target Account\n(gRPC)"| GRPC
     GRPC -->|"4. Check Target Status"| ACCOUNT_SVC
-    UC -->|"5. Save Transfer (COMPLETED) & Outbox Event\n(Single DB Transaction)"| DB
+    UC -->|"5. Save Transfer (PROCESSING) & Outbox Event\n(Single DB Transaction)"| DB
     OUTBOX -->|"6. Poll PENDING events"| DB
     OUTBOX -->|"7. Publish Event"| KAFKA
 ```
@@ -79,6 +86,7 @@ flowchart LR
 | **TransferUseCase** | `internal/usecase` | Implements core business logic. Uses concurrency (WaitGroups/ErrGroup) for parallel gRPC calls. Coordinates database transactions and implements the Outbox Pattern. |
 | **TransferRepository** | `internal/repository` | Handles PostgreSQL database interactions using pessimistic locking (`SELECT ... FOR UPDATE`) to prevent concurrent modification issues during transfer confirmations. |
 | **OutboxWorker** | `internal/worker` | Background polling worker that scans the `outbox_events` table for `PENDING` events and reliably publishes them to Kafka. Retries on failure. |
+| **TransferResultWorker** | `internal/worker` | Consumes `transfer.results` from `account-service` and sets the final status. Duplicates are harmless, database errors are retried without skipping a message. |
 | **AccountGrpcClient** | `internal/gateway/grpc` | gRPC client connecting to `account-service` to rigorously validate account status and verify sufficient balances before locking funds. |
 | **TransferEventPublisher** | `internal/gateway/messaging` | Kafka sync producer using Sarama. Partitions messages by `source_account_number` to guarantee ordered event delivery per account. |
 
@@ -111,9 +119,18 @@ Transfers progress through a strict state machine:
 | Status | Trigger | Description |
 |---|---|---|
 | `PENDING` | `InitiateTransfer` | Transfer drafted. Accounts validated but balances are not affected yet. Awaiting user confirmation. |
-| `COMPLETED` | `ConfirmTransfer` / `TopUp` | User confirmed. Settled at timestamp recorded. Outbox event created for balance impact. |
-| `FAILED` | `CancelTransfer` / System Error | User cancelled the pending transfer or a technical error occurred. |
+| `PROCESSING` | `ConfirmTransfer` / `TopUp` | Handed to `account-service` through the outbox. The money has not moved yet. |
+| `COMPLETED` | Result from `account-service` | Debit and credit are booked. `settled_at` is the time that happened. |
+| `FAILED` | `CancelTransfer` / Result from `account-service` | User cancelled the pending transfer, or the transfer was refused and no money moved. `failure_reason` is `INSUFFICIENT_BALANCE`, `SOURCE_ACCOUNT_NOT_ACTIVE`, `TARGET_ACCOUNT_NOT_ACTIVE`, `TARGET_BALANCE_OUT_OF_RANGE` or `CANCELLED_BY_USER`. |
 | `REVERSED` | Future use | A completed transfer is reversed manually due to dispute or fraud. |
+
+A client that needs the final result polls `GET /transfers/:referenceId` after the confirm.
+
+If `account-service` cannot process an event after about two minutes of retries, it moves the event to `transfer.events.DLT` and the transfer stays `PROCESSING`, because nobody knows the outcome yet. Fix the cause and copy the record back to `transfer.events`: a reference that was already decided is never booked twice.
+
+**Upgrading from a version without `transfer.results`:** stop every old `account-service` instance, start the new ones, then update `transfer-service`. An old `account-service` moves the money but reports no result, so the transfer would stay `PROCESSING`. Before the upgrade, look for overdrawn accounts (`SELECT account_number, balance FROM account WHERE balance < 0`): until they are corrected, the database also rejects freezing or closing them.
+
+The topics `transfer.results` and `transfer.events.DLT` must exist if the broker does not create topics automatically.
 
 ---
 
@@ -155,9 +172,9 @@ All endpoints are protected by JWT and include a Correlation ID middleware. Base
 
 | Method | Endpoint | Description | Idempotency Key |
 |---|---|---|:---:|
-| `POST` | `/transfers/topup` | Top-up from external source to a bank account. Directly completes. | Required |
+| `POST` | `/transfers/topup` | Top-up from external source to a bank account (`PROCESSING`) | Required |
 | `POST` | `/transfers` | Initiate an internal transfer (Drafts as `PENDING`) | Required |
-| `POST` | `/transfers/:referenceId/confirm` | Confirm an initiated transfer (`PENDING` → `COMPLETED`) | N/A |
+| `POST` | `/transfers/:referenceId/confirm` | Confirm an initiated transfer (`PENDING` → `PROCESSING`) | N/A |
 | `POST` | `/transfers/:referenceId/cancel` | Cancel an initiated transfer (`PENDING` → `FAILED`) | N/A |
 
 ### Queries & History
@@ -166,7 +183,7 @@ All endpoints are protected by JWT and include a Correlation ID middleware. Base
 |---|---|---|
 | `GET` | `/transfers/:referenceId` | Get detailed transfer receipt and status |
 | `GET` | `/transfers` | Get paginated list of my transfers |
-| `GET` | `/transfers/accounts/:accountNumber/history` | Get account statement / mutation history |
+| `GET` | `/transfers/accounts/:accountNumber/history` | Get account statement / mutation history. Owner of the account only |
 
 > **Header Requirements**: 
 > - `Authorization: Bearer <your_token>`
@@ -203,6 +220,8 @@ Configuration is loaded from `config.json` (development) or `config-prod.json` (
   },
   "kafka": {
     "bootstrap": { "servers": "localhost:9092" },
+    "group": { "id": "transfer-service" },
+    "consumer": { "topic": "transfer.results" },
     "producer": { "enabled": true, "topic": "transfer.events" }
   }
 }
@@ -233,7 +252,8 @@ transfer-service/
 │   ├── shared/                      # Exceptions, API Response formats
 │   ├── telemetry/                   # OpenTelemetry config
 │   ├── usecase/                     # Core Business Logic
-│   └── worker/                      # Outbox Poller daemon
+│   └── worker/                      # Outbox Poller and Result Consumer daemons
+├── test/                            # Integration tests (need Docker): go test ./test/
 ├── secrets/                         # RSA Public Key folder
 ├── docker-compose.yaml              # Docker composition with PostgreSQL
 ├── Dockerfile                       # Multi-stage Docker build script

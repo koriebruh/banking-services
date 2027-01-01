@@ -107,14 +107,27 @@ public interface AccountRepository extends R2dbcRepository<Account, UUID> {
 
 
     /**
-     * Find account by account number for update.
+     * Lock one account, whatever its status — the caller must check the status.
      */
     @Query("""
             SELECT * FROM account
-            WHERE account_number = :accountNumber AND status = 'ACTIVE'
+            WHERE account_number = :accountNumber
             FOR UPDATE
             """)
     Mono<Account> findByAccountNumberForUpdate(String accountNumber);
+
+    /**
+     * Lock several accounts, whatever their status — the caller must check the status.
+     * Rows are locked in account_number order, so two transfers in opposite directions
+     * wait for each other instead of deadlocking.
+     */
+    @Query("""
+            SELECT * FROM account
+            WHERE account_number IN (:accountNumbers)
+            ORDER BY account_number
+            FOR UPDATE
+            """)
+    Flux<Account> findAllByAccountNumberInForUpdate(List<String> accountNumbers);
 
     /**
      * Count accounts by user (for limit validation).

@@ -43,6 +43,9 @@
         "reset": "earliest"
       }
     },
+    "consumer": {
+      "topic": "transfer.results"
+    },
     "producer": {
       "enabled": true,
       "topic": "transfer.events"

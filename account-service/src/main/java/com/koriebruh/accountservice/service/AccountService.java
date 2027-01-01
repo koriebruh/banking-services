@@ -205,7 +205,8 @@ public class AccountService {
             UpdateAccountStatusRequest request,
             String userCode
     ) {
-        return accountRepository.findByAccountNumber(accountNumber)
+        // Lock the row: otherwise a concurrent call can overwrite CLOSED, the terminal state
+        return accountRepository.findByAccountNumberForUpdate(accountNumber)
                 .switchIfEmpty(Mono.error(new AccountExceptions.AccountNotFoundException(accountNumber)))
                 .flatMap(account -> {
                     if (account.getStatus() == CLOSED) {
