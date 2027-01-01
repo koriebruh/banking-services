@@ -32,20 +32,18 @@ type TopUpResponse struct {
 
 func (r *TopUpRequest) ToEntity(userID uuid.UUID) *entity.Transfer {
 	desc := r.Description
-	settledAt := time.Now().UTC()
 	return &entity.Transfer{
 		ID:                  uuid.New(),
 		ReferenceID:         r.IdempotencyKey,
 		UserID:              userID,
 		TransferType:        entity.TransferTypeTopUp,
-		Status:              entity.TransferStatusCompleted, // langsung COMPLETED
+		Status:              entity.TransferStatusProcessing, // COMPLETED baru setelah account-service mengkredit saldo
 		SourceAccountNumber: "EXTERNAL",
 		TargetAccountNumber: r.TargetAccountNumber,
 		Amount:              r.Amount,
 		SourceCurrency:      r.Currency,
 		TargetCurrency:      r.Currency,
 		Description:         desc,
-		SettledAt:           &settledAt,
 		CreatedAt:           time.Now().UTC(),
 		UpdatedAt:           time.Now().UTC(),
 	}

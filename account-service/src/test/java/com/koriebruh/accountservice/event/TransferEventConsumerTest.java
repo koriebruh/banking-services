@@ -95,6 +95,21 @@ class TransferEventConsumerTest extends BaseIntegrationTest {
         assertThat(ledgerSum(b)).isEqualByComparingTo("40");
     }
 
+    // #6 — two confirmed transfers that together exceed the balance
+    @Test
+    void twoTransfersOverTheBalanceAtOnce_exactlyOneGoesThrough() throws Exception {
+        String source = account("100", "ACTIVE");
+        String target = account("0", "ACTIVE");
+
+        runAtOnce(List.of(
+                () -> deliver(ref(), source, target, "100"),
+                () -> deliver(ref(), source, target, "100")));
+
+        assertThat(balance(source)).isEqualByComparingTo("0");
+        assertThat(balance(target)).isEqualByComparingTo("100");
+        assertThat(ledgerSum(source)).isEqualByComparingTo("-100");
+    }
+
     @Test
     void sameEventManyTimesAtOnce_movesMoneyOnce() throws Exception {
         String source = account("100", "ACTIVE");

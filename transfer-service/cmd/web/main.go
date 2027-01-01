@@ -13,6 +13,7 @@ func main() {
 	validate := config.NewValidator(viperConfig)
 	app := config.NewFiber(viperConfig)
 	producer := config.NewKafkaProducer(viperConfig, log)
+	consumer := config.NewKafkaConsumerGroup(viperConfig, log)
 	grpc := config.NewGrpc(viperConfig, log)
 	tel, err := config.NewTelemetry(context.Background(), viperConfig, log)
 
@@ -32,6 +33,7 @@ func main() {
 		Validate:      validate,
 		Config:        viperConfig,
 		KafkaProducer: producer,
+		KafkaConsumer: consumer,
 		Grpc:          grpc,
 		Telemetry:     tel,
 	})

@@ -165,7 +165,8 @@ func (uc *TransferUseCase) Initiate(ctx context.Context, userID uuid.UUID, req *
 	return toInitiateResponse(transfer), nil
 }
 
-// Confirm executes the transfer — transitions PENDING → COMPLETED and publishes Kafka event.
+// Confirm hands the transfer to account-service — transitions PENDING → PROCESSING and publishes Kafka event.
+// COMPLETED or FAILED follows from the result, see TransferResultWorker.
 func (uc *TransferUseCase) Confirm(ctx context.Context, userID uuid.UUID, referenceID string, userCode string) (*model.ConfirmTransferResponse, error) {
 	// Before the row lock, so no lock is held during the gRPC call. Initiate checks the owner too,
 	// this covers transfers that were already PENDING when that check was added.
@@ -210,11 +211,7 @@ func (uc *TransferUseCase) Confirm(ctx context.Context, userID uuid.UUID, refere
 		return nil, exception.ErrTransferNotConfirmable
 	}
 
-	settledAt := time.Now().UTC()
-
-	if err := uc.TransferRepository.UpdateStatus(tx, referenceID, entity.TransferStatusCompleted, map[string]interface{}{
-		"settled_at": settledAt,
-	}); err != nil {
+	if err := uc.TransferRepository.UpdateStatus(tx, referenceID, entity.TransferStatusProcessing, nil); err != nil {
 		uc.Log.Errorf("Failed to update transfer status referenceId=%s: %v", referenceID, err)
 		return nil, err
 	}
@@ -248,8 +245,7 @@ func (uc *TransferUseCase) Confirm(ctx context.Context, userID uuid.UUID, refere
 
 	return &model.ConfirmTransferResponse{
 		ReferenceID: referenceID,
-		Status:      string(entity.TransferStatusCompleted),
-		SettledAt:   &settledAt,
+		Status:      string(entity.TransferStatusProcessing),
 	}, nil
 }
 

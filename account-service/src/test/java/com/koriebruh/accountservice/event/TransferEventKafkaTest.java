@@ -92,6 +92,8 @@ class TransferEventKafkaTest extends BaseIntegrationTest {
         awaitBalance(target, "5"); // the partition is not blocked
         assertThat(balance(source)).isEqualByComparingTo("95");
         assertThat(read("transfer.events.DLT", ref, 1)).containsExactly(payload);
+        // Unknown outcome: no result may be announced, neither COMPLETED nor FAILED
+        assertThat(read("transfer.results", ref, 1, Duration.ofSeconds(2))).isEmpty();
     }
 
     @Test
@@ -107,6 +109,45 @@ class TransferEventKafkaTest extends BaseIntegrationTest {
         awaitBalance(target, "5");
         assertThat(balance(source)).isEqualByComparingTo("95");
         assertThat(read("transfer.events.DLT", marker, 2)).hasSize(2);
+    }
+
+    @Test
+    void refusedTransfer_redeliveredAfterTopUp_staysFailed() throws Exception {
+        String source = account("10");
+        String target = account("0");
+        String ref = UUID.randomUUID().toString();
+        String payload = event(ref, source, target, "50");
+
+        send(source, payload);
+        assertThat(read("transfer.results", ref, 1)).hasSize(1);
+
+        send("EXTERNAL", event(UUID.randomUUID().toString(), "EXTERNAL", source, "100"));
+        awaitBalance(source, "110");
+        send(source, payload);
+
+        List<String> results = read("transfer.results", ref, 2);
+        assertThat(results).hasSize(2).allSatisfy(json -> {
+            JsonNode result = MAPPER.readTree(json);
+            assertThat(result.get("status").asText()).isEqualTo("FAILED");
+            assertThat(result.get("failure_reason").asText()).isEqualTo("INSUFFICIENT_BALANCE");
+        });
+        assertThat(balance(source)).isEqualByComparingTo("110");
+        assertThat(balance(target)).isEqualByComparingTo("0");
+    }
+
+    @Test
+    void bookedTransfer_redelivered_isAnnouncedAgainButBookedOnce() throws Exception {
+        String source = account("100");
+        String target = account("0");
+        String ref = UUID.randomUUID().toString();
+
+        send(source, event(ref, source, target, "40"));
+        send(source, event(ref, source, target, "40"));
+
+        assertThat(read("transfer.results", ref, 2)).hasSize(2)
+                .allSatisfy(json -> assertThat(MAPPER.readTree(json).get("status").asText()).isEqualTo("COMPLETED"));
+        assertThat(balance(source)).isEqualByComparingTo("60");
+        assertThat(balance(target)).isEqualByComparingTo("40");
     }
 
     // ------------------------------------------------------------------ helpers

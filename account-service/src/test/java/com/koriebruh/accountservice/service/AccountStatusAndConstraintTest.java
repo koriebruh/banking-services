@@ -30,6 +30,18 @@ class AccountStatusAndConstraintTest extends BaseIntegrationTest {
     @Autowired
     TransactionalOperator tx;
 
+    // #6 — last line of defence
+    @Test
+    void databaseRejectsANegativeBalance() {
+        Account account = save(new BigDecimal("10"), AccountStatus.ACTIVE);
+
+        assertThatThrownBy(() -> accountRepository
+                .updateBalanceWithOptimisticLock(account.getId(), new BigDecimal("-0.0001"), account.getBalance())
+                .block())
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("chk_account_balance_not_negative");
+    }
+
     // CLOSED is terminal: an unfreeze that read FROZEN before the close committed must not reopen the account
     @Test
     void unfreezeRunningDuringClose_doesNotReopenTheAccount() throws Exception {

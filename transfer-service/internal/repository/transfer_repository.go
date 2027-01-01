@@ -104,6 +104,31 @@ func (r *TransferRepository) FindByAccountNumber(db *gorm.DB, accountNumber stri
 	return transfers, total, nil
 }
 
+// ApplyResult sets the final status reported by account-service and tells whether a row changed.
+//
+// COMPLETED is only reached from PROCESSING. FAILED is also accepted for a COMPLETED transfer: the previous
+// version wrote COMPLETED at confirm, before the money moved. account-service stores exactly one outcome
+// per reference_id, so a transfer that really was booked never gets a FAILED result.
+func (r *TransferRepository) ApplyResult(db *gorm.DB, referenceID string, status entity.TransferStatus, failureReason *string, occurredAt time.Time) (bool, error) {
+	from := []entity.TransferStatus{entity.TransferStatusProcessing}
+	var settledAt *time.Time
+	if status == entity.TransferStatusCompleted {
+		settledAt = &occurredAt
+	} else {
+		from = append(from, entity.TransferStatusCompleted)
+	}
+
+	res := db.Model(&entity.Transfer{}).
+		Where("reference_id = ? AND status IN ?", referenceID, from).
+		Updates(map[string]interface{}{
+			"status":         status,
+			"settled_at":     settledAt,
+			"failure_reason": failureReason,
+			"updated_at":     time.Now().UTC(),
+		})
+	return res.RowsAffected > 0, res.Error
+}
+
 func (r *TransferRepository) UpdateStatus(db *gorm.DB, referenceID string, status entity.TransferStatus, extra map[string]interface{}) error {
 	updates := map[string]interface{}{
 		"status":     status,

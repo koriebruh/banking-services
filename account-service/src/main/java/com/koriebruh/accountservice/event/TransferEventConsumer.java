@@ -12,8 +12,10 @@ import com.koriebruh.accountservice.repository.TransferOutcomeRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Mono;
@@ -23,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Consumes transfer.events from transfer-service. This is where a transfer is decided.
@@ -32,10 +35,11 @@ import java.util.Map;
  *   2. Outcome already stored for this reference_id? Keep it, move nothing
  *   3. Check both accounts; if one check fails nothing moves and the outcome is FAILED
  *   4. Debit + credit + ledger entries + outcome
+ *   5. Publish the outcome to transfer.results
  *
  * The method blocks until all of this is done. Any exception reaches the container's error
  * handler (see KafkaConfig), which retries and finally moves the record to the dead letter topic.
- * A redelivery finds the stored outcome and changes nothing.
+ * A redelivery finds the stored outcome and only repeats step 5.
  */
 @Slf4j
 @Component
@@ -44,6 +48,7 @@ public class TransferEventConsumer {
 
     private static final String EXTERNAL = "EXTERNAL"; // source of a TOP_UP, not an account of this bank
     private static final Duration SETTLE_TIMEOUT = Duration.ofSeconds(30);
+    private static final long PUBLISH_TIMEOUT_SECONDS = 30;
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .registerModule(new JavaTimeModule())
@@ -53,6 +58,10 @@ public class TransferEventConsumer {
     private final BalanceLedgerRepository balanceLedgerRepository;
     private final TransferOutcomeRepository transferOutcomeRepository;
     private final TransactionalOperator transactionalOperator;
+    private final KafkaTemplate<String, byte[]> bytesKafkaTemplate;
+
+    @Value("${app.kafka.topic-produce.transfer-results}")
+    private String resultTopic;
 
     @KafkaListener(
             topics = "${app.kafka.topic-consume.transfer-events}",
@@ -63,9 +72,11 @@ public class TransferEventConsumer {
         TransferEvent event = parse(record.value());
         log.info("Received transfer.event referenceId={}", event.getReferenceId());
 
-        settle(event)
+        TransferOutcome outcome = settle(event)
                 .as(transactionalOperator::transactional)
                 .block(SETTLE_TIMEOUT);
+
+        publishResult(outcome);
     }
 
     /**
@@ -111,7 +122,7 @@ public class TransferEventConsumer {
 
                     Account source = accounts.get(event.getSourceAccountNumber());
                     Account target = accounts.get(event.getTargetAccountNumber());
-                    String refusal = topUp ? null : refuseDebit(source);
+                    String refusal = topUp ? null : refuseDebit(source, event.getAmount());
                     if (refusal == null && (target == null || !target.isOperational())) {
                         refusal = "TARGET_ACCOUNT_NOT_ACTIVE";
                     }
@@ -129,9 +140,12 @@ public class TransferEventConsumer {
                 });
     }
 
-    private String refuseDebit(Account source) {
+    private String refuseDebit(Account source, BigDecimal amount) {
         if (source == null || !source.isOperational()) {
             return "SOURCE_ACCOUNT_NOT_ACTIVE";
+        }
+        if (!source.hasSufficientBalance(amount)) {
+            return "INSUFFICIENT_BALANCE";
         }
         return null;
     }
@@ -166,5 +180,16 @@ public class TransferEventConsumer {
                 .failureReason(failureReason)
                 .createdAt(Instant.now())
                 .build();
+    }
+
+    private void publishResult(TransferOutcome outcome) throws Exception {
+        byte[] payload = MAPPER.writeValueAsBytes(new TransferResultEvent(
+                outcome.getReferenceId(),
+                outcome.getStatus(),
+                outcome.getFailureReason(),
+                outcome.getCreatedAt().toString()));
+
+        bytesKafkaTemplate.send(resultTopic, outcome.getReferenceId(), payload)
+                .get(PUBLISH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 }

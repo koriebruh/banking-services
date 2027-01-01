@@ -84,7 +84,7 @@ public class KafkaConfig {
     }
 
     /**
-     * For payloads that are already serialized: dead letters.
+     * For payloads that are already serialized: transfer results and dead letters.
      */
     @Bean
     public KafkaTemplate<String, byte[]> bytesKafkaTemplate() {

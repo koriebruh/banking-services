@@ -27,7 +27,7 @@ func NewTransferEventPublisher(producer sarama.SyncProducer, log *logrus.Logger,
 
 // Publish sends a TransferEvent to Kafka topic: transfer.event
 // Partition key = source_account_number — guarantees ordered delivery per account.
-// Called ONLY after transfer status transitions to COMPLETED.
+// Called ONLY after transfer status transitions to PROCESSING.
 func (p *TransferEventPublisher) Publish(ctx context.Context, event event.TransferEvent) error {
 	event.OccurredAt = time.Now().UTC()
 

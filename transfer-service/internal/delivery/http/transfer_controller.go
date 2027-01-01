@@ -47,7 +47,7 @@ func (c *TransferController) TopUp(ctx *fiber.Ctx) error {
 	}
 
 	return ctx.Status(fiber.StatusCreated).JSON(
-		response.Success("Top up successful", resp, correlationID),
+		response.Success("Top up accepted", resp, correlationID),
 	)
 }
 

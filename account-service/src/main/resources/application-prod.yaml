@@ -60,6 +60,7 @@ app:
   kafka:
     topic-produce:
       account-events: account.events
+      transfer-results: transfer.results
     topic-consume:
       transfer-events: transfer.events
   event:
