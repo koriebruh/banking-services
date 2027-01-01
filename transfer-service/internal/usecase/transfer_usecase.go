@@ -125,8 +125,11 @@ func (uc *TransferUseCase) Initiate(ctx context.Context, userID uuid.UUID, req *
 	// Ini akan menghemat waktu response sebesar selisih latency terlama diantara dua service. Sangat penting saat traffic payload tinggi.
 	g, gCtx := errgroup.WithContext(ctx)
 
-	// Goroutine 1: Validasi account source melalui gRPC
+	// Goroutine 1: Validasi pemilik dan account source melalui gRPC
 	g.Go(func() error {
+		if err := uc.requireOwner(gCtx, req.SourceAccountNumber, userID); err != nil {
+			return err
+		}
 		_, err := uc.AccountGrpcClient.ValidateAccount(gCtx,
 			req.SourceAccountNumber,
 			req.Amount.String(),
@@ -164,6 +167,25 @@ func (uc *TransferUseCase) Initiate(ctx context.Context, userID uuid.UUID, req *
 
 // Confirm executes the transfer — transitions PENDING → COMPLETED and publishes Kafka event.
 func (uc *TransferUseCase) Confirm(ctx context.Context, userID uuid.UUID, referenceID string, userCode string) (*model.ConfirmTransferResponse, error) {
+	// Before the row lock, so no lock is held during the gRPC call. Initiate checks the owner too,
+	// this covers transfers that were already PENDING when that check was added.
+	draft, err := uc.TransferRepository.FindByReferenceID(uc.DB, referenceID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, exception.ErrTransferNotFound
+		}
+		return nil, err
+	}
+	if draft.UserID != userID {
+		return nil, exception.ErrTransferNotFound
+	}
+	if draft.Status != entity.TransferStatusPending {
+		return nil, exception.ErrTransferNotConfirmable
+	}
+	if err := uc.requireOwner(ctx, draft.SourceAccountNumber, userID); err != nil {
+		return nil, err
+	}
+
 	tx := uc.DB.Begin()
 	if tx.Error != nil {
 		return nil, tx.Error
@@ -371,6 +393,21 @@ func (uc *TransferUseCase) GetAccountHistory(ctx context.Context, userID uuid.UU
 //-----------------------------------------------------------------------
 // Private helpers
 // -----------------------------------------------------------------------
+
+// requireOwner answers ErrAccountNotFound unless account-service says that userID owns the account.
+// Someone else's account, a missing account and an answer without an owner all look the same to the caller.
+func (uc *TransferUseCase) requireOwner(ctx context.Context, accountNumber string, userID uuid.UUID) error {
+	account, err := uc.AccountGrpcClient.GetAccountDetail(ctx, accountNumber)
+	if err != nil {
+		return err
+	}
+	owner, err := uuid.Parse(account.UserId)
+	if err != nil || owner == uuid.Nil || owner != userID {
+		uc.Log.Warnf("Access to account refused accountNumber=%s userId=%s", accountNumber, userID)
+		return exception.ErrAccountNotFound
+	}
+	return nil
+}
 
 func toInitiateResponse(t *entity.Transfer) *model.InitiateTransferResponse {
 	return &model.InitiateTransferResponse{
